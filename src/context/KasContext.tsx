@@ -4,11 +4,13 @@ import React, {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from 'react';
 import { SEED_DATA } from '../data/seedData';
 import {
   getInitialSessionRole,
+  getSessionAdminPinHash,
   hasSeenAuthGate,
   markAuthGateSeen,
   saveSessionRole,
@@ -27,6 +29,9 @@ import type {
 } from '../types/kas';
 
 const DATASET_STORAGE_KEY = 'kaskosan_dataset_v1';
+const CLOUD_POLL_INTERVAL_MS = 15_000;
+
+export type SyncStatus = 'idle' | 'syncing' | 'synced' | 'offline';
 
 interface MutationResult {
   ok: boolean;
@@ -48,6 +53,8 @@ export interface NewTransactionInput {
 interface KasContextValue {
   dataset: KosDataset;
   role: UserRole;
+  syncStatus: SyncStatus;
+  refreshFromCloud: (silent?: boolean) => Promise<void>;
   selectedMonth: number | 'ALL';
   setSelectedMonth: (month: number | 'ALL') => void;
   isAuthModalOpen: boolean;
@@ -113,6 +120,7 @@ export const KasProvider: React.FC<{ children: React.ReactNode }> = ({
 }) => {
   const [dataset, setDataset] = useState<KosDataset>(() => loadDataset());
   const [role, setRole] = useState<UserRole>(() => getInitialSessionRole());
+  const [syncStatus, setSyncStatus] = useState<SyncStatus>('idle');
   const [selectedMonth, setSelectedMonth] = useState<number | 'ALL'>('ALL');
   const [isAuthModalOpen, setIsAuthModalOpen] = useState<boolean>(
     () => !hasSeenAuthGate()
@@ -120,6 +128,9 @@ export const KasProvider: React.FC<{ children: React.ReactNode }> = ({
   const [isChangePinModalOpen, setIsChangePinModalOpen] = useState(false);
   const [isExcelModalOpen, setIsExcelModalOpen] = useState(false);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
+
+  const isWritingCloudRef = useRef(false);
+  const lastVersionRef = useRef<number>(0);
 
   useEffect(() => {
     try {
@@ -142,6 +153,142 @@ export const KasProvider: React.FC<{ children: React.ReactNode }> = ({
       }, 3600);
     },
     []
+  );
+
+  const refreshFromCloud = useCallback(
+    async (silent = false) => {
+      if (isWritingCloudRef.current) return;
+      try {
+        if (!silent) setSyncStatus('syncing');
+        const res = await fetch('/api/kas', { cache: 'no-store' });
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}`);
+        }
+        const data = (await res.json()) as {
+          dataset?: KosDataset;
+          version?: number;
+        };
+        if (
+          data?.dataset &&
+          Array.isArray(data.dataset.members) &&
+          Array.isArray(data.dataset.transactions)
+        ) {
+          if (!isWritingCloudRef.current) {
+            setDataset(data.dataset);
+            if (typeof data.version === 'number') {
+              lastVersionRef.current = data.version;
+            }
+          }
+          setSyncStatus('synced');
+          if (!silent) {
+            showToast('Data kas terbaru dimuat dari cloud.', 'success');
+          }
+        }
+      } catch {
+        setSyncStatus('offline');
+        if (!silent) {
+          showToast(
+            'Gagal menyegarkan data dari cloud. Menampilkan cache lokal.',
+            'error'
+          );
+        }
+      }
+    },
+    [showToast]
+  );
+
+  // Sinkronisasi otomatis saat buka halaman, fokus kembali, & interval berkala
+  useEffect(() => {
+    void refreshFromCloud(true);
+
+    const intervalId = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void refreshFromCloud(true);
+      }
+    }, CLOUD_POLL_INTERVAL_MS);
+
+    const handleFocus = () => {
+      if (document.visibilityState === 'visible') {
+        void refreshFromCloud(true);
+      }
+    };
+
+    window.addEventListener('focus', handleFocus);
+    document.addEventListener('visibilitychange', handleFocus);
+
+    return () => {
+      window.clearInterval(intervalId);
+      window.removeEventListener('focus', handleFocus);
+      document.removeEventListener('visibilitychange', handleFocus);
+    };
+  }, [refreshFromCloud]);
+
+  const pushDatasetToCloud = useCallback(
+    async (nextDataset: KosDataset) => {
+      const pinHash = getSessionAdminPinHash();
+      if (!pinHash) return;
+
+      isWritingCloudRef.current = true;
+      setSyncStatus('syncing');
+
+      try {
+        const res = await fetch('/api/kas', {
+          method: 'PUT',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-admin-pin-hash': pinHash,
+          },
+          body: JSON.stringify({ dataset: nextDataset }),
+        });
+
+        if (res.status === 401) {
+          setRole('VIEWER');
+          saveSessionRole('VIEWER');
+          setSyncStatus('offline');
+          showToast(
+            'Sesi PIN Bendahara kedaluwarsa atau berubah. Silakan login ulang.',
+            'error'
+          );
+          return;
+        }
+
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}`);
+        }
+
+        const saved = (await res.json()) as {
+          dataset?: KosDataset;
+          version?: number;
+        };
+        if (typeof saved.version === 'number') {
+          lastVersionRef.current = saved.version;
+        }
+        if (saved.dataset) {
+          setDataset(saved.dataset);
+        }
+        setSyncStatus('synced');
+      } catch {
+        setSyncStatus('offline');
+        showToast(
+          'Perubahan tersimpan lokal, namun gagal sinkron ke server cloud.',
+          'error'
+        );
+      } finally {
+        isWritingCloudRef.current = false;
+      }
+    },
+    [showToast]
+  );
+
+  const commitDatasetChange = useCallback(
+    (updater: (prev: KosDataset) => KosDataset) => {
+      setDataset((prev) => {
+        const next = updater(prev);
+        void pushDatasetToCloud(next);
+        return next;
+      });
+    },
+    [pushDatasetToCloud]
   );
 
   const ensureAdminGuard = useCallback((): MutationResult | null => {
@@ -233,7 +380,7 @@ export const KasProvider: React.FC<{ children: React.ReactNode }> = ({
         };
       }
 
-      setDataset((prev) => {
+      commitDatasetChange((prev) => {
         let updatedMembers = prev.members;
         let memberId: string | undefined;
         let memberName: string | undefined;
@@ -277,10 +424,10 @@ export const KasProvider: React.FC<{ children: React.ReactNode }> = ({
         };
       });
 
-      showToast('Transaksi berhasil ditambahkan.', 'success');
+      showToast('Transaksi ditambahkan & disinkronkan ke cloud.', 'success');
       return { ok: true };
     },
-    [ensureAdminGuard, showToast]
+    [commitDatasetChange, ensureAdminGuard, showToast]
   );
 
   const updateTransaction = useCallback(
@@ -288,7 +435,7 @@ export const KasProvider: React.FC<{ children: React.ReactNode }> = ({
       const blocked = ensureAdminGuard();
       if (blocked) return blocked;
 
-      setDataset((prev) => {
+      commitDatasetChange((prev) => {
         let updatedMembers = prev.members;
         const nextTransactions = prev.transactions.map((tx) => {
           if (tx.id !== id) return tx;
@@ -345,10 +492,10 @@ export const KasProvider: React.FC<{ children: React.ReactNode }> = ({
         };
       });
 
-      showToast('Transaksi berhasil diperbarui.', 'success');
+      showToast('Transaksi diperbarui & disinkronkan ke cloud.', 'success');
       return { ok: true };
     },
-    [ensureAdminGuard, showToast]
+    [commitDatasetChange, ensureAdminGuard, showToast]
   );
 
   const deleteTransaction = useCallback(
@@ -356,15 +503,15 @@ export const KasProvider: React.FC<{ children: React.ReactNode }> = ({
       const blocked = ensureAdminGuard();
       if (blocked) return blocked;
 
-      setDataset((prev) => ({
+      commitDatasetChange((prev) => ({
         ...prev,
         transactions: prev.transactions.filter((tx) => tx.id !== id),
       }));
 
-      showToast('Transaksi telah dihapus.', 'info');
+      showToast('Transaksi dihapus & disinkronkan ke cloud.', 'info');
       return { ok: true };
     },
-    [ensureAdminGuard, showToast]
+    [commitDatasetChange, ensureAdminGuard, showToast]
   );
 
   const recordDues = useCallback(
@@ -425,14 +572,14 @@ export const KasProvider: React.FC<{ children: React.ReactNode }> = ({
         quantity: quantity && quantity > 0 ? quantity : undefined,
       };
 
-      setDataset((prev) => ({
+      commitDatasetChange((prev) => ({
         ...prev,
         facilities: [...prev.facilities, item],
       }));
       showToast('Fasilitas kosan ditambahkan.', 'success');
       return { ok: true };
     },
-    [ensureAdminGuard, showToast]
+    [commitDatasetChange, ensureAdminGuard, showToast]
   );
 
   const deleteFacility = useCallback(
@@ -440,14 +587,14 @@ export const KasProvider: React.FC<{ children: React.ReactNode }> = ({
       const blocked = ensureAdminGuard();
       if (blocked) return blocked;
 
-      setDataset((prev) => ({
+      commitDatasetChange((prev) => ({
         ...prev,
         facilities: prev.facilities.filter((f) => f.id !== id),
       }));
       showToast('Item fasilitas dihapus.', 'info');
       return { ok: true };
     },
-    [ensureAdminGuard, showToast]
+    [commitDatasetChange, ensureAdminGuard, showToast]
   );
 
   const importExcelData = useCallback(
@@ -455,7 +602,7 @@ export const KasProvider: React.FC<{ children: React.ReactNode }> = ({
       const blocked = ensureAdminGuard();
       if (blocked) return blocked;
 
-      setDataset((prev) => ({
+      commitDatasetChange((prev) => ({
         ...imported,
         facilities:
           imported.facilities.length > 0
@@ -465,12 +612,12 @@ export const KasProvider: React.FC<{ children: React.ReactNode }> = ({
         lastSyncedAt: new Date().toISOString(),
       }));
       showToast(
-        `Berhasil sinkron ${imported.transactions.length} transaksi dari Excel.`,
+        `Berhasil sinkron ${imported.transactions.length} transaksi ke cloud.`,
         'success'
       );
       return { ok: true };
     },
-    [ensureAdminGuard, showToast]
+    [commitDatasetChange, ensureAdminGuard, showToast]
   );
 
   const importJsonBackup = useCallback(
@@ -490,33 +637,35 @@ export const KasProvider: React.FC<{ children: React.ReactNode }> = ({
             error: 'Format JSON backup tidak valid.',
           };
         }
-        setDataset({
+        commitDatasetChange(() => ({
           ...parsed,
           lastSyncedAt: new Date().toISOString(),
-        });
-        showToast('Backup JSON berhasil dipulihkan.', 'success');
+        }));
+        showToast('Backup JSON berhasil dipulihkan ke cloud.', 'success');
         return { ok: true };
       } catch {
         return { ok: false, error: 'Gagal membaca file JSON backup.' };
       }
     },
-    [ensureAdminGuard, showToast]
+    [commitDatasetChange, ensureAdminGuard, showToast]
   );
 
   const resetData = useCallback((): MutationResult => {
     const blocked = ensureAdminGuard();
     if (blocked) return blocked;
 
-    setDataset(cloneSeed());
+    commitDatasetChange(() => cloneSeed());
     setSelectedMonth('ALL');
     showToast('Data dikembalikan ke seed awal Kosan.xlsx.', 'info');
     return { ok: true };
-  }, [ensureAdminGuard, showToast]);
+  }, [commitDatasetChange, ensureAdminGuard, showToast]);
 
   const value = useMemo<KasContextValue>(
     () => ({
       dataset,
       role,
+      syncStatus,
+      refreshFromCloud,
       selectedMonth,
       setSelectedMonth,
       isAuthModalOpen,
@@ -544,6 +693,8 @@ export const KasProvider: React.FC<{ children: React.ReactNode }> = ({
     [
       dataset,
       role,
+      syncStatus,
+      refreshFromCloud,
       selectedMonth,
       isAuthModalOpen,
       isChangePinModalOpen,

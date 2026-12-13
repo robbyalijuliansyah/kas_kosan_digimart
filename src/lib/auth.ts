@@ -2,13 +2,14 @@ import type { UserRole } from '../types/kas';
 
 /**
  * SHA-256 hash untuk PIN default Bendahara ("123456").
- * PIN tidak pernah disimpan dalam bentuk plain text di kode sumber maupun localStorage.
+ * PIN tidak pernah disimpan dalam bentuk plain text di kode sumber maupun storage.
  */
 const DEFAULT_PIN_SHA256 =
   '8d969eef6ecad3c29a3a629280e686cf0c3f5d5a86aff3ca12020c923adc6c92';
 
 const PIN_HASH_STORAGE_KEY = 'kaskosan_admin_pin_sha256_v1';
 const SESSION_ROLE_KEY = 'kaskosan_session_role_v1';
+const SESSION_ADMIN_HASH_KEY = 'kaskosan_session_pin_hash_v1';
 const SESSION_GATE_SEEN_KEY = 'kaskosan_gate_seen_v1';
 
 /**
@@ -117,32 +118,109 @@ export function getStoredPinHash(): string {
   return DEFAULT_PIN_SHA256;
 }
 
+export function getSessionAdminPinHash(): string | null {
+  try {
+    const hash = sessionStorage.getItem(SESSION_ADMIN_HASH_KEY);
+    if (hash && /^[a-f0-9]{64}$/i.test(hash)) {
+      return hash;
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+export function saveSessionAdminPinHash(pinHash: string | null): void {
+  try {
+    if (pinHash) {
+      sessionStorage.setItem(SESSION_ADMIN_HASH_KEY, pinHash);
+    } else {
+      sessionStorage.removeItem(SESSION_ADMIN_HASH_KEY);
+    }
+  } catch {
+    // ignore
+  }
+}
+
 export async function verifyAdminPin(pin: string): Promise<boolean> {
   const inputHash = await hashPinSha256(pin);
-  return inputHash === getStoredPinHash();
+
+  try {
+    const res = await fetch('/api/auth', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'verify', pinHash: inputHash }),
+    });
+    if (res.ok) {
+      saveSessionAdminPinHash(inputHash);
+      return true;
+    }
+    if (res.status === 401) {
+      return false;
+    }
+  } catch {
+    // Fallback offline / dev tanpa API route
+  }
+
+  const localValid = inputHash === getStoredPinHash();
+  if (localValid) {
+    saveSessionAdminPinHash(inputHash);
+  }
+  return localValid;
 }
 
 export async function updateAdminPin(
   currentPin: string,
   newPin: string
 ): Promise<{ ok: boolean; error?: string }> {
-  const isValid = await verifyAdminPin(currentPin);
-  if (!isValid) {
-    return { ok: false, error: 'PIN saat ini tidak sesuai.' };
-  }
   if (!/^\d{4,8}$/.test(newPin.trim())) {
     return { ok: false, error: 'PIN baru harus berupa 4 hingga 8 digit angka.' };
   }
+
+  const currentHash = await hashPinSha256(currentPin);
   const newHash = await hashPinSha256(newPin);
-  localStorage.setItem(PIN_HASH_STORAGE_KEY, newHash);
-  return { ok: true };
+
+  try {
+    const res = await fetch('/api/auth', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        action: 'change',
+        currentPinHash: currentHash,
+        newPinHash: newHash,
+      }),
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      error?: string;
+    };
+
+    if (!res.ok) {
+      return { ok: false, error: data.error ?? 'PIN saat ini tidak sesuai.' };
+    }
+
+    localStorage.setItem(PIN_HASH_STORAGE_KEY, newHash);
+    saveSessionAdminPinHash(newHash);
+    return { ok: true };
+  } catch {
+    // Fallback offline / dev lokal
+    if (currentHash !== getStoredPinHash()) {
+      return { ok: false, error: 'PIN saat ini tidak sesuai.' };
+    }
+    localStorage.setItem(PIN_HASH_STORAGE_KEY, newHash);
+    saveSessionAdminPinHash(newHash);
+    return { ok: true };
+  }
 }
 
 export function getInitialSessionRole(): UserRole {
   try {
     const saved = sessionStorage.getItem(SESSION_ROLE_KEY);
-    if (saved === 'ADMIN' || saved === 'VIEWER') {
-      return saved;
+    if (saved === 'ADMIN' && getSessionAdminPinHash()) {
+      return 'ADMIN';
+    }
+    if (saved === 'VIEWER') {
+      return 'VIEWER';
     }
   } catch {
     // ignore
@@ -154,6 +232,9 @@ export function saveSessionRole(role: UserRole): void {
   try {
     sessionStorage.setItem(SESSION_ROLE_KEY, role);
     sessionStorage.setItem(SESSION_GATE_SEEN_KEY, '1');
+    if (role !== 'ADMIN') {
+      sessionStorage.removeItem(SESSION_ADMIN_HASH_KEY);
+    }
   } catch {
     // ignore
   }

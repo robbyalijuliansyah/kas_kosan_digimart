@@ -1,11 +1,14 @@
 import React from 'react';
 import {
+  Cloud,
+  CloudOff,
   Eye,
   FileSpreadsheet,
   KeyRound,
   LockOpen,
   LogOut,
   Plus,
+  RefreshCw,
   Shield,
   Wallet,
 } from 'lucide-react';
@@ -21,6 +24,8 @@ export const TopNavbar: React.FC<TopNavbarProps> = ({
   const {
     dataset,
     role,
+    syncStatus,
+    refreshFromCloud,
     selectedMonth,
     setSelectedMonth,
     setIsAuthModalOpen,
@@ -76,6 +81,31 @@ export const TopNavbar: React.FC<TopNavbarProps> = ({
 
           {/* Action Controls */}
           <div className="flex items-center gap-2 flex-wrap">
+            <button
+              type="button"
+              onClick={() => void refreshFromCloud(false)}
+              className="inline-flex items-center gap-1.5 px-2.5 py-2 rounded-xl bg-white border border-[#ECEEF5] hover:border-[#5B46E8]/40 text-xs font-semibold text-[#6E7187] hover:text-[#181926] transition-colors"
+              title="Segarkan data dari cloud"
+            >
+              {syncStatus === 'syncing' ? (
+                <RefreshCw
+                  className="w-3.5 h-3.5 text-[#5B46E8] animate-spin"
+                  strokeWidth={2}
+                />
+              ) : syncStatus === 'offline' ? (
+                <CloudOff className="w-3.5 h-3.5 text-[#C94A32]" strokeWidth={2} />
+              ) : (
+                <Cloud className="w-3.5 h-3.5 text-[#5B46E8]" strokeWidth={2} />
+              )}
+              <span className="hidden lg:inline">
+                {syncStatus === 'syncing'
+                  ? 'Sinkron...'
+                  : syncStatus === 'offline'
+                    ? 'Offline'
+                    : 'Cloud Sync'}
+              </span>
+            </button>
+
             <button
               type="button"
               onClick={() => setIsExcelModalOpen(true)}
